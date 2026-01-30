@@ -1,0 +1,14 @@
+PySide6>=6.7.0
+qasync>=0.27.1
+paramiko>=3.4.0
+pyte>=0.8.2
+pyqtgraph>=0.13.3
+SQLAlchemy>=2.0.0
+pymysql>=1.1.0
+psycopg2-binary>=2.9.9
+redis>=5.0.1
+docker>=7.0.0
+confluent-kafka>=2.3.0
+elasticsearch>=8.12.0
+croniter>=2.0.1
+python-jose>=3.3.0

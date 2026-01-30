@@ -62,6 +62,217 @@ Let's generate the response.
 
 ***
 
+# OmniDevTool - 全能开发者终端平台  
+**项目版本**: 1.0 (MVP 阶段)  
+**目标用户**: Java / DevOps 开发者  
+**主框架**: Python 3.10+ / PySide6 (Qt 6.7) / asyncio  
+**目标**: 集成 SSH、监控、日志、DB、Redis、Docker、DevToys 于一体，超越 WindTerm  
+
+---
+
+## 🧱 项目架构总览
+
+```
+OmniDevTool/
+├── main.py                     # 启动入口、应用初始化
+├── core/
+│   ├── __init__.py
+│   ├── plugin_base.py          # 插件接口基类 (核心抽象)
+│   ├── config.py               # 全局配置 (SSH 仓库、日志路径等)
+│   ├── event_bus.py            # 模块间事件总线 (如: "log_line_received")
+│   └── thread_pool.py          # 全局异步线程池 (QThreadPool 管理)
+├── ui/
+│   ├── main_window.py          # 主窗口 (QMainWindow)，含侧边栏、TabWidget
+│   ├── components/
+│   │   ├── terminal_widget.py  # 自定义终端渲染组件（基于 QGraphicsView）
+│   │   ├── smart_table.py      # 支持虚拟滚动的 QTableView 封装
+│   │   └── live_plot.py        # PyQtGraph 封装的实时图表控件
+│   └── stylesheet.qss          # 全局暗色主题样式表
+├── modules/
+│   ├── terminal/               # SSH 终端模块
+│   │   ├── __init__.py
+│   │   ├── controller.py       # 连接管理、命令发送
+│   │   ├── emulator.py         # pyte 终端状态机
+│   │   └── widget.py           # UI 与事件绑定
+│   ├── monitor/
+│   │   ├── __init__.py
+│   │   ├── collector.py        # 远程系统数据采集（SSH + 解析）
+│   │   └── widget.py           # 实时图表 UI
+│   ├── log_viewer/
+│   │   ├── __init__.py
+│   │   ├── parser.py           # Java日志结构化解析 + 堆栈折叠
+│   │   ├── loader.py           # mmap大文件流式加载
+│   │   └── widget.py           # 支持搜索/过滤的虚拟列表
+│   ├── database/
+│   │   ├── __init__.py
+│   │   ├── connection.py       # SQLAlchemy 连接池
+│   │   └── widget.py           # SQL 编辑器 + 结果集（只读版）
+│   ├── nosql_redis/
+│   │   ├── __init__.py
+│   │   ├── client.py           # redis-py 封装（支持 SSH 隧道）
+│   │   └── widget.py           # Redis 键树 + 数据编辑器
+│   ├── docker_mgr/
+│   │   ├── __init__.py
+│   │   ├── client.py           # docker SDK（支持 ssh:// 协议）
+│   │   └── widget.py           # 容器列表、日志、启动/停止
+│   ├── middleware/
+│   │   ├── __init__.py
+│   │   ├── kafka_client.py     # confluent-kafka 消费者守护
+│   │   ├── es_client.py        # elasticsearch-py 查询封装
+│   │   └── widget.py           # Kafka/TOPIC 列表 + ES 查询面板
+│   └── devtoys/
+│       ├── __init__.py
+│       ├── json_tool.py        # JSON 格式化/校验/路径提取
+│       ├── base64_tool.py
+│       ├── jwt_tool.py
+│       └── widget.py           # 工具切换面板 + 输入输出区
+├── resources/
+│   ├── icons/                  # SVG 图标
+│   └── samples/                # 示例日志文件
+└── requirements.txt
+```
+
+---
+
+## 📂 模块开发明细（按优先级排序）
+
+### 1. 核心框架 (Core) —— 开发优先级：⭐⭐⭐⭐⭐
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `core/plugin_base.py` | 插件生命周期接口 | 定义所有模块必须实现的抽象类：<br>`class BaseModule:`<br>`def init_ui(self) -> QWidget:`<br>`def get_config() -> dict:`<br>`def load_config(config: dict):`<br>`def close():` |
+| `core/config.py` | 配置系统 | 使用 `toml` 或 `json` 存储连接信息：<br>```toml<br>[ssh_connections]<br>"prod-server" = {host="192.168.1.10", port=22, user="appuser", key_path="/home/xxx/.ssh/id_rsa"}<br>``` |
+| `core/event_bus.py` | 模块通信 | 使用 PyQt `Signal` + `Slot` 实现跨模块事件：<br>`log_line_received = Signal(str, str)`（模块名，日志行）<br>`server_status_changed = Signal(str, float, float)` |
+| `core/thread_pool.py` | 异步调度 | 封装 `QThreadPool`，提供统一的 `run_async(fn, callback)` 服务，避免手动管理 `QThread`。所有网络/IO操作必须走此通道。 |
+
+> ✅ 开发完此层，即可启动主窗口，动态加载模块并绑定事件。
+
+---
+
+### 2. SSH 终端模块 (Terminal) —— 优先级：⭐⭐⭐⭐⭐
+
+**核心目标**：实现可用的、可交互的终端，支持 Ctrl+C、Copy/Paste、窗口缩放。
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/terminal/emulator.py` | Pyte 终端状态机 | - 使用 `pyte.Screen` 和 `pyte.Stream`<br>- 解析 ANSI 转义序列（颜色、光标移动、清屏）<br>- 维护一个 `Screen(row=50, col=120)` 虚拟屏幕，记录每个字符的坐标、颜色 |
+| `modules/terminal/controller.py` | SSH 控制器 | - 使用 `asyncssh.connect()` 创建异步 SSH 通道<br>- 发送指令：`await channel.write("ls -la\n")`<br>- 接收输出：通过 `async for data in channel` 推送至 `emulator`<br>- 支持 SSH 密钥、密码认证 |
+| `modules/terminal/widget.py` | UI 与交互 | - 基于 `QGraphicsView` + `QGraphicsScene` 自绘终端（**必须**，性能远超 QTextEdit）<br>- 映射 `Screen` 到像素坐标，绘制每个字符（使用 `QPainter.drawText()`）<br>- 实现键盘事件转发：`keyPressEvent` → `channel.write()`<br>- 实现 Copy/Paste：选中文本 → `QApplication.clipboard().setText()` |
+| `modules/terminal/__init__.py` | 注册插件 | `class TerminalModule(BaseModule):` 实现 `init_ui()` 返回 widget.py 实例 |
+
+> ⚠️ **高风险点**：中文宽字符对齐、`vim`/`htop` 模式支持。V1.0 实现标准 shell 即可，复杂交互可后续迭代。
+
+---
+
+### 3. 服务器监控 (Monitor) —— 优先级：⭐⭐⭐⭐⭐（你的核心卖点）
+
+**核心目标**：实时可视化 CPU、内存、IO、网络。
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/monitor/collector.py` | 数据采集 | - 通过 SSH 执行轻量命令：<br>  `cat /proc/loadavg`<br>  `free -b | awk 'NR==2{print $3, $4}'`<br>  `cat /proc/net/dev | grep eth0`<br>- 解析输出并包装为 `{"cpu": 42.5, "mem_used": 8200000000, "net_tx": 250000}`<br>- 以 **1秒** 间隔轮询 |
+| `modules/monitor/widget.py` | 图表 UI | - 使用 `live_plot.LivePlot` 控件（基于 `PyQtGraph`）<br>- 创建 3 条曲线：CPU（红色）、Mem（绿色）、Net Tx/Rx（黄色）<br>- 每次收到新数据，调用 `plot_line.addData(x, y)`<br>- 图表自动滚动（仅保留 120 秒数据）<br>- 支持双击重置坐标轴 |
+| `core/event_bus.py` | 事件绑定 | `collector.py` 解析后，发布：`server_status_changed.emit("prod-server", cpu, mem)`<br>`widget.py` 订阅该事件，更新图表。 |
+
+> ✅ 优势：**非 top 命令解析**，而是直接读取 `/proc`，准确、高效、跨发行版。
+
+---
+
+### 4. 智能日志查看器 (Log Viewer) —— 优先级：⭐⭐⭐⭐⭐（解决你最大痛点）
+
+**核心目标**：流畅查看 10GB 日志，自动识别 Java 堆栈，支持实时过滤。
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/log_viewer/loader.py` | 大文件流式加载 | - 使用 `mmap.mmap()` 映射日志文件（无需全量读入内存）<br>- 实现 `get_line(index)` 方法，返回指定行文本<br>- 维护一个日志索引：`{line_num: offset_in_file}`，使用 `seek()` 跳转 |
+| `modules/log_viewer/parser.py` | 结构化解析 | - 使用正则匹配 Java 异常：<br>  `r"^\s*at .*?\.java:\d+` → 折叠为可展开块<br>- 识别日志级别：`ERROR|WARN|INFO|DEBUG`<br>- 为每一行生成 `LogEntry` 对象：`{level, content, stack_id, timestamp}` |
+| `modules/log_viewer/widget.py` | 智能显示 | - 使用 `smart_table.SmartTable`（继承 QTableView）<br>- 按 `mmap` 索引加载当前屏幕的 200 行（虚拟滚动）<br>- 根据 `LogEntry.level` 设置行背景色：<br>  `ERROR` → #f8d7da，`WARN` → #fff3cd<br>- 支持顶部搜索框：输入 `NullPointerException`，自动高亮并过滤显示行 |
+| `core/event_bus.py` | 实时刷新 | - 如果连接的是远程日志（如 `/opt/app/logs/app.log`），`controller.py` 周期性检查文件修改时间<br>- 新增行 → 发送 `log_line_received.emit("app.log", new_line)` → 追加到表格顶部 |
+
+> 🎯 **关键创新**：**虚拟列表 + mmap**，让你能像看 10MB 文件一样流畅看 10GB 日志。
+
+---
+
+### 5. 数据库管理 (Database) —— 优先级：⭐⭐⭐⭐
+
+**核心目标**：简单、稳定、只读查询 + 结果集展示。
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/database/connection.py` | 连接池 | - 使用 `SQLAlchemy` Core（不使用 ORM）<br>- 支持 `mysql+pymysql`、`postgresql+psycopg2`<br>- 连接配置从 `config.py` 加载 |
+| `modules/database/widget.py` | SQL 界面 | - 左侧：连接树（库 → 表）<br>- 中间：SQL 编辑器（`QPlainTextEdit`）<br>- 右侧：`smart_table.SmartTable` 展示结果<br>- 点击“运行” → `connection.execute(sql)` → `fetchall()` → 填充表格<br>- 支持“导出 CSV”按钮 |
+| ⚠️ **V1.0 约束** | 不支持： | - 表结构编辑<br>- 数据导入导出<br>- 多结果集 |
+
+> ✅ 建议：仅支持 SELECT 查询，其他操作需用户手动执行 DDL/DML。
+
+---
+
+### 6. Redis 管理 (NoSQL Redis) —— 优先级：⭐⭐⭐
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/nosql_redis/client.py` | Redis 客户端 | - 使用 `redis.Redis`，连接参数来自配置文件<br>- 支持 SSH 隧道：通过 `paramiko` 建立本地端口转发，连接 `127.0.0.1:6379` |
+| `modules/nosql_redis/widget.py` | 键树浏览 | - 使用 `QTreeWidget` 显示键分组（如：`user:1:name` → 3 层树）<br>- 双击键名 → 弹出值查看器（String、Hash、List、ZSet）<br>- 支持“刷新”按钮：`SCAN 0 MATCH * COUNT 100`（避免阻塞） |
+
+---
+
+### 7. Docker 管理 (Docker Manager) —— 优先级：⭐⭐⭐
+
+| 文件 | 功能 | 细节 |
+|------|------|------|
+| `modules/docker_mgr/client.py` | Docker SDK | - 本地：`docker.from_env()`<br>- 远程：`docker.APIClient(base_url="ssh://user@host")`（SDK 原生支持） |
+| `modules/docker_mgr/widget.py` | 容器列表 | - 列表：Container Name, Image, Status, Uptime<br>- 按钮：Start/Stop/Restart/ViewLogs<br>- 点击“ViewLogs” → 调用 `container.logs(stream=True, tail=100)` → 连接到 Log Viewer 模块 |
+
+---
+
+### 8. 中间件 (Kafka/ES) —— 优先级：⭐⭐
+
+| 功能 | 细节 |
+|------|------|
+| **Kafka** | - 使用 `confluent-kafka-python`<br>- 列出所有 Topic → 点击查看分区/Consumer Group LAG<br>- 保留“Consumer 1”订阅一个 Topic，后台运行，将最新消息发布到 `event_bus.log_line_received`，用于日志展示 |
+| **Elasticsearch** | - 查询：`es.search(index="app-logs-*", body={"query": {"match": {"message": "timeout"}}})`<br>- 结果格式化为 JSON 表格展示 |
+
+> ✅ Kafka/ES 支持复用 `Log Viewer` 的显示组件，实现统一日志入口。
+
+---
+
+### 9. DevToys 工具箱 —— 优先级：⭐⭐
+
+| 模块 | 功能 | 实现方式 |
+|------|------|----------|
+| JSON Tool | 格式化、验证、XPath 查询 | `json.dumps(indent=2)`, `json.loads()`, `jsonpath-ng` |
+| Base64 | 编码/解码 | `base64.b64encode()` |
+| JWT | 解析、签名验证 | `python-jose` |
+| Cron | 表达式解析 | `croniter` |
+| UUID | 生成 | `uuid4()` |
+| Widget | 左侧选择工具，右侧输入/输出区 | 使用 `QStackedWidget` 切换不同工具面板 |
+
+---
+
+## 🚀 开发路线图（推荐顺序）
+
+| 阶段 | 任务 | 交付物 | 前置条件 |
+|------|------|--------|----------|
+| **1. 基石** | 实现 `core/` 框架 + 主窗口 + 插件加载 | 可启动的空白框架，能显示 5 个 Tab | 无 |
+| **2. 核心** | 实现 `terminal/` 模块 | 可 SSH 登录、输入命令的终端 | 1 |
+| **3. 爆点** | 实现 `monitor/` + `log_viewer/` | 实时 CPU 曲线 + 10GB 日志流畅查看 | 2 |
+| **4. 增效** | 实现 `database/` + `nosql_redis/` | 可查数据库和 Redis 键值 | 2 |
+| **5. 扩展** | 实现 `docker_mgr/` | 查看本地/远程容器 | 1 |
+| **6. 环境** | 实现 `middleware/` + `devtoys/` | Kafka 日志集成、工具箱 | 1-5 |
+
+---
+
+## 🛡️ 高级建议（提升健壮性）
+
+1. **异常隔离**：每个模块崩溃不应影响主程序。使用 `try/except` + `QMessageBox` 展示错误。
+2. **连接状态指示**：在状态栏显示：`[SSH: Connected] [Redis: Disconnected]`
+3. **配置备份**：所有连接配置定期自动备份为 `.bak` 文件。
+4. **热更新**：支持在不重启时重新加载配置（通过信号触发）。
+5. **日志输出**：程序自己日志记录到 `~/.omnidevtool/debug.log`。
+
+---
+
+
 ```markdown
 # OmniDevTool 开发蓝图与架构文档
 
